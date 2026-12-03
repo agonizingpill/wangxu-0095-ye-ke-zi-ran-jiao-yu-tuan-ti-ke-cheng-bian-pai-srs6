@@ -1,6 +1,7 @@
 """Confirm one itinerary per cohort and release its seats transactionally."""
 
 from core.errors import DomainError
+from domain import rollout
 from domain.catalog import lock_slots, slots_by_code
 from domain.cohorts import by_code
 from domain.contracts import PlanState
@@ -44,6 +45,9 @@ def book(conn, plan_id, actor):
             "INSERT INTO wild_reservations(plan_id,slot_code,headcount) VALUES (%s,%s,%s)",
             (plan_id, code, group["party_size"]),
         )
+    # Seat counts changed inside this transaction: any shadow trial on the
+    # same visit day that relied on these slots is invalidated and recomputed.
+    rollout.invalidate_for_slot_codes(conn, codes)
     return conn.execute(
         """UPDATE wild_plans SET state='booked', booked_by=%s, booked_at=now() WHERE id=%s
            RETURNING id,cohort_code,state,booked_at""",
@@ -55,12 +59,16 @@ def release(conn, plan_id, actor, reason):
     _, plan = lock_group_and_plan(conn, plan_id)
     if plan["state"] != PlanState.BOOKED:
         raise DomainError(409, "只有预订后的课单可释放")
-    lock_slots(conn, plan_codes(conn, plan_id))
+    codes = plan_codes(conn, plan_id)
+    lock_slots(conn, codes)
     conn.execute(
         """UPDATE wild_reservations SET released_at=now()
            WHERE plan_id=%s AND released_at IS NULL""",
         (plan_id,),
     )
+    # Released seats return to the pool: invalidate affected trials so they
+    # recompute against the restored capacity.
+    rollout.invalidate_for_slot_codes(conn, codes)
     return conn.execute(
         """UPDATE wild_plans SET state='released', released_by=%s,released_at=now(),release_reason=%s
            WHERE id=%s RETURNING id,cohort_code,state,released_at,release_reason""",

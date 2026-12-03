@@ -3,6 +3,7 @@
 from core.errors import DomainError
 from core.jobs import enqueue
 from domain.cohorts import by_code
+from domain.weights import LEGACY_PROFILE_CODE, LEGACY_WEIGHTS
 
 
 def queue_plan(conn, code):
@@ -34,6 +35,19 @@ def plan_codes(conn, plan_id):
     ]
 
 
+_TRIAL_VIEW_SQL = """
+    SELECT t.id, t.profile_code, t.batch, t.status, t.complete,
+           t.capacity_fingerprint, t.selected, t.ranking, t.job_id, t.attempts,
+           t.error, t.created_at, t.updated_at, t.computed_at,
+           wp.label AS profile_label, wp.weights AS profile_weights, wp.state AS profile_state
+    FROM wild_plan_trials t
+    JOIN wild_weight_profiles wp ON wp.code = t.profile_code
+    WHERE t.plan_id = %s
+    ORDER BY t.id DESC
+    LIMIT 1
+"""
+
+
 def itinerary_view(conn, plan_id):
     plan = plan_record(conn, plan_id, lock=True)
     assigned = conn.execute(
@@ -46,4 +60,20 @@ def itinerary_view(conn, plan_id):
            WHERE ps.plan_id=%s ORDER BY ps.position""",
         (plan_id,),
     ).fetchall()
-    return {"plan": plan, "itinerary": assigned}
+    trial = conn.execute(_TRIAL_VIEW_SQL, (plan_id,)).fetchone()
+
+    # Plans written before the rollout (or rows without a snapshot) were
+    # calculated with the historical coefficients.
+    weight_code = plan["weight_profile_code"] or LEGACY_PROFILE_CODE
+    weights = dict(plan["weights"]) if plan["weights"] is not None else LEGACY_WEIGHTS.as_dict()
+    weight_profile = {"code": weight_code, "weights": weights}
+    return {
+        "plan": plan,
+        "itinerary": assigned,
+        "weight_profile_code": weight_code,
+        "weight_version": weight_code,
+        "weight_profile": weight_profile,
+        "weights": weights,
+        "recommendation_weights": weights,
+        "trial": dict(trial) if trial is not None else None,
+    }

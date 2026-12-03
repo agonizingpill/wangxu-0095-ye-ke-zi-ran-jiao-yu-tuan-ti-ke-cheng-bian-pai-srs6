@@ -2,6 +2,8 @@
 
 from collections import Counter
 
+from domain.weights import LEGACY_WEIGHTS, RecommendationWeights
+
 
 def failure_reasons(slot: dict, group: dict) -> list[str]:
     reasons = []
@@ -18,14 +20,20 @@ def failure_reasons(slot: dict, group: dict) -> list[str]:
     return reasons
 
 
-def relevance(slot: dict, group: dict) -> float:
+def relevance(slot: dict, group: dict, weights: RecommendationWeights | None = None) -> float:
+    w = weights or LEGACY_WEIGHTS
     tags = set(group["interest_tags"])
     coverage = len(tags.intersection(slot["interest_tags"])) / len(tags)
     age_distance = abs((slot["age_min"] + slot["age_max"]) - (group["youngest"] + group["oldest"])) / 2
-    return round(8 * coverage + 0.6 / (1 + age_distance), 3)
+    return round(w.interest * coverage + w.age / (1 + age_distance), 3)
 
 
-def prepare(slots: list[dict], group: dict) -> tuple[list[dict], dict]:
+def prepare(
+    slots: list[dict],
+    group: dict,
+    weights: RecommendationWeights | None = None,
+) -> tuple[list[dict], dict]:
+    w = weights or LEGACY_WEIGHTS
     eligible = []
     rejected = Counter()
     for slot in slots:
@@ -33,5 +41,5 @@ def prepare(slots: list[dict], group: dict) -> tuple[list[dict], dict]:
         if failures:
             rejected.update(failures)
         else:
-            eligible.append({**slot, "relevance": relevance(slot, group)})
+            eligible.append({**slot, "relevance": relevance(slot, group, w)})
     return eligible, dict(rejected)

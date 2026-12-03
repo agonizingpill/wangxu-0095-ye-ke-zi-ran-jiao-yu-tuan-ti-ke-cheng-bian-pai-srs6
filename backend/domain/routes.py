@@ -2,8 +2,13 @@
 
 from fastapi import APIRouter
 
-from domain import catalog_routes, group_routes, itinerary_routes
+from domain import catalog_routes, group_routes, itinerary_routes, weight_routes
 
 router = APIRouter()
-for feature in (catalog_routes.router, group_routes.router, itinerary_routes.router):
+for feature in (
+    catalog_routes.router,
+    group_routes.router,
+    itinerary_routes.router,
+    weight_routes.router,
+):
     router.include_router(feature)

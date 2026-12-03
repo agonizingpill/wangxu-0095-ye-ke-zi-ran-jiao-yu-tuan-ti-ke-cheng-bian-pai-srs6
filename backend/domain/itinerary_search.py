@@ -3,6 +3,7 @@
 from itertools import combinations
 
 from domain.relevance import prepare
+from domain.weights import LEGACY_WEIGHTS, RecommendationWeights
 
 _FLOOR_TRAVEL = {
     frozenset(("pond", "lab")): 12,
@@ -33,11 +34,29 @@ def itinerary_cost(path: tuple[dict, ...]) -> int | None:
     return idle
 
 
-def plan_slots(slots: list[dict], group: dict) -> tuple[list[dict], dict]:
-    eligible, rejected = prepare(slots, group)
+def rerank_score(
+    relevance_sum: float,
+    theme_count: int,
+    idle: int,
+    weights: RecommendationWeights,
+) -> float:
+    return round(
+        relevance_sum + weights.theme * theme_count - weights.wait * idle,
+        3,
+    )
+
+
+def plan_slots(
+    slots: list[dict],
+    group: dict,
+    weights: RecommendationWeights | None = None,
+) -> tuple[list[dict], dict]:
+    w = weights or LEGACY_WEIGHTS
+    eligible, rejected = prepare(slots, group, w)
     eligible.sort(key=lambda item: (item["starts"], item["code"]))
     ranked = sorted(eligible, key=lambda item: (-item["relevance"], item["starts"], item["code"]))
     summary = {
+        "weights": w.as_dict(),
         "relevance_order": [{"code": x["code"], "score": x["relevance"]} for x in ranked[:12]],
         "eligible_count": len(eligible),
         "filter_counts": rejected,
@@ -54,7 +73,9 @@ def plan_slots(slots: list[dict], group: dict) -> tuple[list[dict], dict]:
             if idle is None:
                 continue
             themes = sorted({slot["theme"] for slot in path})
-            score = round(sum(slot["relevance"] for slot in path) + 5 * len(themes) - .035 * idle, 3)
+            score = rerank_score(
+                sum(slot["relevance"] for slot in path), len(themes), idle, w,
+            )
             order = (-score, tuple(slot["starts"] for slot in path), tuple(slot["code"] for slot in path))
             if best_key is None or order < best_key:
                 best, best_key = path, order

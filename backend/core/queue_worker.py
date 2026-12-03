@@ -5,9 +5,11 @@ import time
 
 from psycopg.types.json import Jsonb
 
+from core.bootstrap import migrate
 from core.db import transaction
 from core.errors import DomainError
 from core.readiness import heartbeat
+from domain import rollout
 from domain.tasks import run
 
 log = logging.getLogger(__name__)
@@ -21,6 +23,17 @@ def publish_heartbeat():
         except Exception:
             log.exception("Cannot update heartbeat")
         stop.wait(3)
+
+
+def reconcile_trials():
+    """Backfill lost/partial trial work so a resumed trial keeps progressing."""
+    while not stop.is_set():
+        try:
+            with transaction() as conn:
+                rollout.reconcile(conn)
+        except Exception:
+            log.exception("Trial reconciliation failed")
+        stop.wait(5)
 
 
 def perform_one() -> bool:
@@ -57,9 +70,20 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     logging.basicConfig(level=logging.INFO)
+    # The worker may be started before/without the API lifespan; ensure the
+    # rollout schema exists and any interrupted trial is resumable.
+    try:
+        migrate()
+    except Exception:
+        log.exception("Worker migration failed")
     with transaction() as conn:
         conn.execute("SELECT 1 FROM jobs LIMIT 1")
+        try:
+            rollout.reconcile(conn)
+        except Exception:
+            log.exception("Initial trial reconciliation failed")
     threading.Thread(target=publish_heartbeat, daemon=True).start()
+    threading.Thread(target=reconcile_trials, daemon=True).start()
     while not stop.is_set():
         try:
             if not perform_one():

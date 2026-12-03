@@ -40,13 +40,29 @@ curl http://localhost:18394/health
 
 预订时先锁定团体和目标班次，再以当前余位复核状态并一次性写入所有占位；不同团体争同一班次也经过该检查。释放保留原记录并把座位重新计入余量。课程内容和日程来自馆方预载的合成目录，演示日为 2026-12-06。当前跨场地转场分钟为固定馆内路径数据。
 
+## 推荐权重换版试算
+
+评分系数不再只写死在算法里：`domain/weights.py` 定义 `interest`（兴趣覆盖，旧版 8）、`age`（年龄距离，旧版 0.6）、`theme`（主题数加分，旧版 5）、`wait`（等候分钟扣分，旧版 0.035）四个权重；旧版系数与上文公式逐位一致（禾苗首排仍为 `LENS-0900` + `SEED-0950`、总分 22.795）。迁移 `013_weight_rollout.sql` 增加权重版本表 `wild_weight_profiles`、单行总闸 `wild_weight_rollout`、课单权重快照列与影子试算表 `wild_plan_trials`。
+
+换版按“先试算、齐了才一起切”的口径执行：
+
+1. **启动试算**：运营/管理员 `POST /weight-rollout/trials`，请求体可带 `{"weights":{"interest":10,"age":0.6,"theme":2,"wait":0.02},"profile_code":"v2","plan_ids":[…]}`；省略 `weights` 时使用内置候选 v2（10 / 0.6 / 2 / 0.02），省略 `plan_ids` 时覆盖当时全部 `review` 课单。接口返回每张课单的试算编号与 worker 任务，worker 以候选权重对**最新余位**计算影子结果（`ready` 完整或 `shortfall` 排不满），不改动正式课单。
+2. **试算期间照常营业**：登记团体、生成编排、审核预订与释放都不受影响；新编排任务在执行时读取总闸的 `active_code`，试算未切换前始终是 `legacy`。已经 `booked`/`released` 的课单保留自己的 `weight_profile_code` 与 `weights` 快照，永远照旧。
+3. **余位变化即失效重算**：预订或释放事务会调用失效检查，把同一访问日、仍未完结的试算置为 `stale` 并重新排队；试算结果还保存当日班次余位指纹，切闸前再次比对，指纹不符同样拒绝切换并重算。
+4. **排齐才一起切**：`POST /weight-rollout/cutover` 检查**当前所有** `review` 课单是否都有“最新指纹下完整可行”的候选试算。任一缺失、仍在算、已失效或 `shortfall`，返回 409 与 `gate.blockers`，总闸保持 `trialing` + `legacy`（有团排不齐就沿用旧版）。全部齐备时，切换在单个事务内完成：用候选班次替换这批待审课单的 `wild_plan_slots` 与 `ranking`、把课单快照定格为候选权重，候选版本转为 `active`、旧版转为 `retired`，总闸置 `switched`。已在队列中的编排任务与切换后新接的团体，从各自执行/创建起使用新版。
+5. **中断可恢复**：试算行与任务都落库；worker 启动时执行迁移与 `reconcile`，运行中每 5 秒补建缺失试算行、为丢失的任务重新排队；也可 `POST /weight-rollout/resume` 立即恢复。算齐并成功切闸之前，生产路径一直使用旧版。中止试算用 `POST /weight-rollout/abort`（试算记录置 `superseded`，可同版本号重新发起）。
+6. **核对用课单接口**：`GET /plans/{plan_id}` 在原有 `plan` 与 `itinerary` 之外返回 `weight_profile_code`（别名 `weight_version`）、`weights`（别名 `recommendation_weights`、`weight_profile.weights`）以及 `trial`（候选版本、系数、状态、`selected` 推荐班次、`ranking` 明细与容量指纹）；`GET /weight-rollout`（别名 `GET /weights`、`/weights/rollout`）与 `GET /weight-rollout/trials` 可查看整批进度。`GET /weight-profiles` / `POST /weight-profiles` 分别用于列出和预先登记权重版本。
+
+接口同时注册了 `POST /weight-trials`、`/weight-rollout/start`、`/weights/trial`、`/weights/cutover`、`/weights/activate`、`/weights/abort`、`/weights/resume` 等别名；完整合约见 `GET /openapi.json`。
+
 ## 运维
 
 | 模块 | 实现 |
 | --- | --- |
 | API、鉴权、审计 | FastAPI 与 JWT，`backend/main.py`、`backend/core/` |
 | 业务词汇 | `domain/contracts.py` 的 `Interest`、`PlanState`；与 `migrations/011_school_groups.sql`、`migrations/012_field_itineraries.sql` 中的值同步 |
-| 课程编排与占位 | `domain/itinerary_search.py`、`domain/bookings.py`、PostgreSQL 16 |
+| 课程编排与占位 | `domain/itinerary_search.py`、`domain/relevance.py`（权重参数化见 `domain/weights.py`）、`domain/bookings.py`、PostgreSQL 16 |
+| 权重换版试算 | `domain/rollout.py`（试算/失效/恢复/切闸）、`domain/weight_routes.py`、`migrations/013_weight_rollout.sql`，任务 kind 为 `wild_weight_trial` |
 | 任务与代理 | Python 3.11.2 worker、Redis 7 健康状态、Nginx 网关 |
 
 Compose 启动 gateway、backend、worker、db、redis。运行 `docker compose ps` 确认服务，`docker compose logs backend worker` 排查。开发机安装 `backend/requirements.txt`，在 `backend/` 运行 `uvicorn main:app --reload`，另设 `DATABASE_URL`、`JWT_SECRET` 与 `REDIS_URL`。Compose 端口使用 `GATEWAY_PORT`、`BACKEND_PORT`、`DB_PORT`，自动演示数据使用 `SEED_DEMO`。在共享环境部署前请改用独立口令及密钥。清理环境时使用 `docker compose down -v`。

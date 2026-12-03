@@ -22,7 +22,7 @@ def list_plans(state: PlanState | None = None, _user=Depends(allow())):
     with transaction() as conn:
         state_arg = state.value if state else None
         rows = conn.execute(
-            """SELECT id,cohort_code,state,booked_at,released_at FROM wild_plans
+            """SELECT id,cohort_code,state,weight_profile_code,booked_at,released_at FROM wild_plans
                WHERE (%s::text IS NULL OR state=%s) ORDER BY id DESC LIMIT 100""",
             (state_arg, state_arg),
         ).fetchall()
